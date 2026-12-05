@@ -1,14 +1,14 @@
 import csv
-import copy
 import datetime
 import json
 import locale
 import os
+import re
 import secrets
 import sys
 import uuid
 
-from PySide6.QtCore import Qt, QTimer, QTranslator, QLibraryInfo, QEvent
+from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QFont, QGuiApplication, QIcon, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +47,7 @@ from dialogs import (
     TrashDialog,
     TwoFactorDialog,
     VaultPickerDialog,
+    apply_qt_language,
 )
 
 
@@ -58,10 +59,7 @@ PASSWORD_HISTORY_LIMIT = 10
 
 def get_resource_path(relative_path):
     """获取资源绝对路径，兼容开发环境与 PyInstaller 打包环境。"""
-    try:
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
 
@@ -215,6 +213,9 @@ class MainWindow(QMainWindow):
         self.clipboard_timer.timeout.connect(self.clear_clipboard)
 
         self.setup_ui()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.apply_auto_lock_settings()
         self.refresh_table()
 
@@ -259,9 +260,6 @@ class MainWindow(QMainWindow):
     def reset_idle_timer(self):
         self.last_activity = datetime.datetime.now()
 
-    def load_config_safe(self):
-        return self.preferences
-
     def show_lock_screen(self):
         if self.is_locked:
             return
@@ -270,21 +268,29 @@ class MainWindow(QMainWindow):
         self.clipboard_timer.stop()
         QApplication.clipboard().clear()
 
-        while self.is_locked:
-            self.lock_screen = LockScreen(self)
-            self.lock_screen.setWindowTitle(i18n._t("lock_screen_title"))
-            if not self.lock_screen.exec():
-                continue
+        central = self.centralWidget()
+        if central is not None:
+            central.hide()
 
-            pwd = self.lock_screen.password_edit.text()
-            derived = crypto_utils.derive_key_for_kdf(pwd, self.master_salt, self.kdf_spec)
-            if secrets.compare_digest(derived, self.master_key):
-                self.is_locked = False
-                self.reset_idle_timer()
-                self.statusBar().showMessage(i18n._t("unlock_btn"), 2000)
-                continue
+        try:
+            while self.is_locked:
+                self.lock_screen = LockScreen(self)
+                self.lock_screen.setWindowTitle(i18n._t("lock_screen_title"))
+                if not self.lock_screen.exec():
+                    continue
 
-            MsgBox.warning(self, i18n._t("error_title"), i18n._t("decrypt_error"))
+                pwd = self.lock_screen.password_edit.text()
+                derived = crypto_utils.derive_key_for_kdf(pwd, self.master_salt, self.kdf_spec)
+                if secrets.compare_digest(derived, self.master_key):
+                    self.is_locked = False
+                    self.reset_idle_timer()
+                    self.statusBar().showMessage(i18n._t("unlock_btn"), 2000)
+                    continue
+
+                MsgBox.warning(self, i18n._t("error_title"), i18n._t("decrypt_error"))
+        finally:
+            if central is not None:
+                central.show()
 
     def setup_ui(self):
         central_widget = QWidget()
@@ -383,7 +389,8 @@ class MainWindow(QMainWindow):
 
         self.add_shortcut = QShortcut(QKeySequence("Ctrl+N"), self)
         self.add_shortcut.activated.connect(self.add_entry)
-        self.delete_shortcut = QShortcut(QKeySequence("Delete"), self)
+        self.delete_shortcut = QShortcut(QKeySequence("Delete"), self.table)
+        self.delete_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.delete_shortcut.activated.connect(self.delete_entry)
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self.focus_search)
 
@@ -394,6 +401,9 @@ class MainWindow(QMainWindow):
         widths_changed = self.preferences.get("column_widths") != current_widths
         self.preferences["column_widths"] = current_widths
         if not self._dirty and not widths_changed:
+            app = QApplication.instance()
+            if app is not None and hasattr(app, "removeEventFilter"):
+                app.removeEventFilter(self)
             event.accept()
             return
 
@@ -429,10 +439,16 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        app = QApplication.instance()
+        if app is not None and hasattr(app, "removeEventFilter"):
+            app.removeEventFilter(self)
         event.accept()
 
     def eventFilter(self, obj, event):
-        if obj is self.table.viewport() and event.type() == event.Type.MouseButtonPress:
+        if not self.is_locked and event.type() in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.KeyPress,
+        ):
             self.reset_idle_timer()
         return super().eventFilter(obj, event)
 
@@ -503,8 +519,19 @@ class MainWindow(QMainWindow):
         category_filter = self.category_filter.currentData()
 
         for i, entry in enumerate(self.passwords):
-            if search_text and not any(search_text in str(v).lower() for v in entry.values() if v):
-                continue
+            category_text = self.get_category_text(entry.get("category", "other"))
+            if search_text:
+                searchable = (
+                    entry.get("name", ""),
+                    entry.get("url", ""),
+                    entry.get("username", ""),
+                    entry.get("category", ""),
+                    category_text,
+                    entry.get("notes", ""),
+                    entry.get("updated_at", ""),
+                )
+                if not any(search_text in str(val).lower() for val in searchable if val):
+                    continue
 
             if category_filter != "all" and entry.get("category", "other") != category_filter:
                 continue
@@ -522,7 +549,7 @@ class MainWindow(QMainWindow):
             self.table.setItem(
                 row,
                 4,
-                QTableWidgetItem(self.get_category_text(entry.get("category", "other"))),
+                QTableWidgetItem(category_text),
             )
             self.table.setItem(row, 5, QTableWidgetItem(entry.get("notes", "")))
             self.table.setItem(row, 6, QTableWidgetItem(entry.get("updated_at", "") or "-"))
@@ -570,7 +597,7 @@ class MainWindow(QMainWindow):
             new_password = new_data.get("password", "")
 
             if old_password and new_password != old_password:
-                history = entry.get("password_history", [])
+                history = list(entry.get("password_history", []))
                 history.insert(
                     0,
                     {
@@ -582,7 +609,7 @@ class MainWindow(QMainWindow):
                     history = history[:PASSWORD_HISTORY_LIMIT]
                 new_data["password_history"] = history
             elif old_password:
-                new_data["password_history"] = entry.get("password_history", [])
+                new_data["password_history"] = list(entry.get("password_history", []))
 
             self.passwords[orig_index] = new_data
             self.mark_dirty()
@@ -629,8 +656,8 @@ class MainWindow(QMainWindow):
                 entry_copy["deleted_at"] = now_str
                 self.trash.insert(0, entry_copy)
             self.mark_dirty()
-            self.save_and_refresh()
-            self.statusBar().showMessage(i18n._t("moved_to_trash_success"), 2000)
+            if self.save_and_refresh():
+                self.statusBar().showMessage(i18n._t("moved_to_trash_success"), 2000)
 
     def clear_clipboard(self):
         QApplication.clipboard().clear()
@@ -641,6 +668,10 @@ class MainWindow(QMainWindow):
         row = self.table.rowAt(pos.y())
         if row < 0:
             return
+
+        if not self.table.item(row, 0).isSelected():
+            self.table.clearSelection()
+            self.table.selectRow(row)
 
         menu = QMenu(self)
         edit_action = menu.addAction(i18n._t("edit_btn"))
@@ -653,7 +684,6 @@ class MainWindow(QMainWindow):
             return
 
         if action == delete_action:
-            self.table.setCurrentCell(row, 0)
             self.delete_entry()
 
     def on_table_double_click(self, index):
@@ -724,12 +754,10 @@ class MainWindow(QMainWindow):
             if sanitized_entries:
                 old_passwords = list(self.passwords)
                 self.passwords.extend(sanitized_entries)
-                try:
-                    self.save_and_refresh()
-                except Exception:
+                if not self.save_and_refresh():
                     self.passwords = old_passwords
                     self.refresh_table()
-                    raise
+                    return
 
                 MsgBox.information(
                     self,
@@ -792,13 +820,13 @@ class MainWindow(QMainWindow):
         with open(file_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        sections = content.split("---")
+        sections = re.split(r"(?:^|\r?\n)\s*---\s*(?:\r?\n|$)", content)
         for section in sections:
-            section = section.strip()
-            if not section:
+            section = section.strip("\r\n")
+            if not section.strip():
                 continue
 
-            lines = section.split("\n")
+            lines = section.splitlines()
             entry = {
                 "name": "",
                 "url": "",
@@ -806,37 +834,50 @@ class MainWindow(QMainWindow):
                 "password": "",
                 "notes": "",
                 "category": "other",
+                "updated_at": "",
             }
 
-            if lines[0].startswith("### "):
-                entry["name"] = lines[0][4:].strip()
+            if lines[0].lstrip().startswith("### "):
+                entry["name"] = lines[0].lstrip()[4:].strip()
 
             notes_lines = []
             is_notes = False
-            for line in lines[1:]:
-                line = line.strip()
-                if line.startswith("- **URL**: "):
-                    entry["url"] = line[len("- **URL**: ") :].strip()
+            for raw_line in lines[1:]:
+                stripped = raw_line.strip()
+                if stripped.startswith("- **URL**: "):
+                    entry["url"] = stripped[len("- **URL**: ") :].strip()
+                    is_notes = False
                     continue
-                if line.startswith("- **Username**: "):
-                    entry["username"] = line[len("- **Username**: ") :].strip()
+                if stripped.startswith("- **Username**: "):
+                    entry["username"] = stripped[len("- **Username**: ") :].strip()
+                    is_notes = False
                     continue
-                if line.startswith("- **Password**: "):
-                    entry["password"] = line[len("- **Password**: ") :].strip()
+                if stripped.startswith("- **Password**: "):
+                    entry["password"] = stripped[len("- **Password**: ") :].strip()
+                    is_notes = False
                     continue
-                if line.startswith("- **Category**: "):
-                    entry["category"] = line[len("- **Category**: ") :].strip()
+                if stripped.startswith("- **Category**: "):
+                    entry["category"] = stripped[len("- **Category**: ") :].strip()
+                    is_notes = False
                     continue
-                if line.startswith("- **Notes**: "):
-                    entry["notes"] = line[len("- **Notes**: ") :].strip()
+                if stripped.startswith("- **Modified**: "):
+                    entry["updated_at"] = stripped[len("- **Modified**: ") :].strip()
+                    is_notes = False
+                    continue
+                if stripped.startswith("- **Notes**:"):
+                    first_note = stripped[len("- **Notes**:") :].strip()
+                    if first_note:
+                        notes_lines.append(first_note)
                     is_notes = True
                     continue
                 if not is_notes:
                     continue
-                notes_lines.append(line)
+                if raw_line.startswith("  "):
+                    notes_lines.append(raw_line[2:])
+                else:
+                    notes_lines.append(raw_line)
 
-            if notes_lines:
-                entry["notes"] += "\n" + "\n".join(notes_lines)
+            entry["notes"] = "\n".join(notes_lines)
 
             if not entry["name"]:
                 continue
@@ -937,13 +978,15 @@ class MainWindow(QMainWindow):
         markdown_items = []
         for entry in self.passwords:
             item = []
-            item.append(f"### {entry['name']}")
-            item.append(f"- **URL**: {entry['url']}")
-            item.append(f"- **Username**: {entry['username']}")
-            item.append(f"- **Password**: {entry['password']}")
+            item.append(f"### {entry.get('name', '')}")
+            item.append(f"- **URL**: {entry.get('url', '')}")
+            item.append(f"- **Username**: {entry.get('username', '')}")
+            item.append(f"- **Password**: {entry.get('password', '')}")
             item.append(f"- **Category**: {entry.get('category', 'other')}")
+            if entry.get("updated_at"):
+                item.append(f"- **Modified**: {entry['updated_at']}")
 
-            notes = entry["notes"]
+            notes = entry.get("notes", "")
             if "\n" in notes:
                 notes_indented = notes.replace("\n", "\n  ")
                 item.append(f"- **Notes**: {notes_indented}")
@@ -1096,6 +1139,7 @@ class MainWindow(QMainWindow):
         self.master_key = key
         self.master_salt = salt
         self.kdf_spec = kdf_spec
+        self._last_totp_secret = ""
         self._dirty = False
         self.refresh_table()
         self.update_trash_btn()
@@ -1115,6 +1159,18 @@ class MainWindow(QMainWindow):
             return
         self._open_vault_path(path)
 
+    def _apply_loaded_preferences(self, prefs):
+        self.preferences = prefs or storage.DEFAULT_PREFERENCES.copy()
+        new_lang = self.preferences.get("language", i18n.current_lang)
+        if new_lang != i18n.current_lang:
+            apply_qt_language(new_lang)
+            self.retranslate_ui()
+        self.apply_auto_lock_settings()
+        col_widths = self.preferences.get("column_widths", [])
+        for i, w in enumerate(col_widths):
+            if i < 7:
+                self.table.setColumnWidth(i, w)
+
     def _open_vault_path(self, path):
         if not storage.is_vault_file(path):
             MsgBox.warning(self, i18n._t("vault_open_error_title"), i18n._t("vault_format_unsupported"))
@@ -1131,18 +1187,19 @@ class MainWindow(QMainWindow):
                     MsgBox.warning(self, i18n._t("error_title"), i18n._t("decrypt_error"))
                     continue
                 if exc.reason == "unsupported_version":
-                    MsgBox.warning(self, i18n._t("vault_open_error_title"), i18n._t("vault_unsupported_v2"))
+                    MsgBox.warning(self, i18n._t("vault_open_error_title"), i18n._t("vault_unsupported_version"))
                 else:
                     MsgBox.critical(self, i18n._t("vault_open_error_title"), i18n._t("vault_load_failed"))
                 return
             self.vault_path = path
             self.passwords, _ = storage.ensure_entry_ids(entries)
             self.trash, _ = storage.ensure_entry_ids(trash)
-            self.preferences = prefs
             self.master_key = key
             self.master_salt = salt
             self.kdf_spec = kdf_spec
+            self._last_totp_secret = ""
             self._dirty = False
+            self._apply_loaded_preferences(prefs)
             self.refresh_table()
             self.update_trash_btn()
             self.statusBar().showMessage(i18n._t("vault_opened"), 3000)
@@ -1151,11 +1208,21 @@ class MainWindow(QMainWindow):
 
 def detect_system_language():
     """根据系统 locale 推断 UI 语言，仅返回 'zh' 或 'en'。"""
-    try:
-        loc = locale.getdefaultlocale()[0] or ""
-    except Exception:
-        loc = ""
-    if loc.lower().startswith("zh"):
+    loc = ""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            loc = locale.windows_locale.get(lang_id, "") or ""
+        except Exception:
+            loc = ""
+    if not loc:
+        try:
+            loc = locale.getlocale()[0] or ""
+        except Exception:
+            loc = ""
+    if loc.lower().startswith(("zh", "chinese")):
         return "zh"
     return "en"
 
@@ -1185,7 +1252,7 @@ def _try_open_vault_for_startup(path, parent=None):
                 MsgBox.warning(parent, i18n._t("error_title"), i18n._t("decrypt_error"))
                 continue
             if exc.reason == "unsupported_version":
-                MsgBox.warning(parent, i18n._t("vault_open_error_title"), i18n._t("vault_unsupported_v2"))
+                MsgBox.warning(parent, i18n._t("vault_open_error_title"), i18n._t("vault_unsupported_version"))
             else:
                 MsgBox.critical(parent, i18n._t("vault_open_error_title"), i18n._t("vault_load_failed"))
             return None
@@ -1206,51 +1273,6 @@ def _create_vault_for_startup(path, parent=None):
             return None
 
 
-def _migrate_legacy_for_startup(legacy_info, parent=None):
-    """启动时迁移旧版 passwords.json → v3 .kgvault。
-
-    返回 (vault_path, entries, prefs, key, salt, kdf_spec, trash) 或 None。
-    迁移成功后清理旧 data/ 目录和根目录旧文件。
-    """
-    while True:
-        dialog = AuthDialog(
-            "login",
-            parent,
-            title=i18n._t("migrate_legacy_title"),
-            message=i18n._t("migrate_legacy_msg"),
-        )
-        if not dialog.exec():
-            return None
-        pwd = dialog.get_password()
-        target_path = storage.DEFAULT_VAULT_PATH
-        try:
-            key, salt, kdf_spec = storage.migrate_legacy_passwords_json(
-                legacy_info["passwords"], legacy_info.get("config"), target_path, pwd
-            )
-        except storage.VaultError as exc:
-            if exc.reason == "wrong_password":
-                MsgBox.warning(parent, i18n._t("error_title"), i18n._t("decrypt_error"))
-                continue
-            MsgBox.critical(parent, i18n._t("vault_open_error_title"), i18n._t("vault_load_failed"))
-            return None
-        except Exception:
-            MsgBox.critical(parent, i18n._t("vault_open_error_title"), i18n._t("vault_load_failed"))
-            return None
-        try:
-            entries, prefs, k2, s2, kdf2, trash2 = storage.load_vault(target_path, pwd)
-        except storage.VaultError:
-            MsgBox.critical(parent, i18n._t("vault_open_error_title"), i18n._t("vault_load_failed"))
-            return None
-        storage.cleanup_legacy_data_dir()
-        storage.cleanup_legacy_root_files()
-        MsgBox.information(
-            parent,
-            i18n._t("vault_migrated_title"),
-            i18n._t("vault_migrated_msg").format(path=target_path),
-        )
-        return target_path, entries, prefs, k2, s2, kdf2, trash2
-
-
 def main():
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
     if hasattr(Qt, "HighDpiScaleFactorRoundingPolicy"):
@@ -1269,13 +1291,7 @@ def main():
     app.setWindowIcon(QIcon(get_resource_path("icon.ico")))
 
     lang = detect_system_language()
-    i18n.set_language(lang)
-
-    app._qt_translator = QTranslator(app)
-    translations_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-    locale_name = "zh_CN" if lang == "zh" else "en"
-    app._qt_translator.load(f"qt_{locale_name}", translations_path)
-    app.installTranslator(app._qt_translator)
+    apply_qt_language(lang, app)
 
     init_vault_path = _resolve_initial_vault_path(sys.argv)
 
@@ -1294,50 +1310,36 @@ def main():
         entries, prefs, master_key, master_salt, kdf_spec, trash = result
         vault_path = init_vault_path
     else:
-        # 优先检测旧 passwords.json，自动迁移
-        legacy_info = storage.detect_legacy_passwords_json()
-        if legacy_info:
-            migrated = _migrate_legacy_for_startup(legacy_info)
-            if migrated is None:
+        # 扫描 EXE 同目录下的 .kgvault 文件
+        exe_dir = storage.get_app_dir()
+        found_vaults = storage.scan_vaults_in_dir(exe_dir)
+        if len(found_vaults) == 1:
+            result = _try_open_vault_for_startup(found_vaults[0])
+            if result is None:
                 sys.exit(0)
-            vault_path, entries, prefs, master_key, master_salt, kdf_spec, trash = migrated
+            entries, prefs, master_key, master_salt, kdf_spec, trash = result
+            vault_path = found_vaults[0]
         else:
-            # 扫描 EXE 同目录下的 .kgvault 文件
-            exe_dir = storage.get_app_dir()
-            found_vaults = storage.scan_vaults_in_dir(exe_dir)
-            if len(found_vaults) == 1:
-                result = _try_open_vault_for_startup(found_vaults[0])
+            # 0 个或多于 1 个 → 引导界面
+            picker = VaultPickerDialog()
+            if not picker.exec():
+                sys.exit(0)
+            chosen_path = picker.chosen_path
+            if picker.chosen_action == "new":
+                result = _create_vault_for_startup(chosen_path)
                 if result is None:
                     sys.exit(0)
                 entries, prefs, master_key, master_salt, kdf_spec, trash = result
-                vault_path = found_vaults[0]
-            else:
-                # 0 个或多于 1 个 → 引导界面
-                picker = VaultPickerDialog()
-                if not picker.exec():
+                vault_path = chosen_path
+            elif picker.chosen_action == "open":
+                result = _try_open_vault_for_startup(chosen_path)
+                if result is None:
                     sys.exit(0)
-                chosen_path = picker.chosen_path
-                if picker.chosen_action == "new":
-                    result = _create_vault_for_startup(chosen_path)
-                    if result is None:
-                        sys.exit(0)
-                    entries, prefs, master_key, master_salt, kdf_spec, trash = result
-                    vault_path = chosen_path
-                elif picker.chosen_action == "open":
-                    result = _try_open_vault_for_startup(chosen_path)
-                    if result is None:
-                        sys.exit(0)
-                    entries, prefs, master_key, master_salt, kdf_spec, trash = result
-                    vault_path = chosen_path
+                entries, prefs, master_key, master_salt, kdf_spec, trash = result
+                vault_path = chosen_path
 
     if lang != prefs.get("language", lang):
-        new_lang = prefs.get("language", lang)
-        i18n.set_language(new_lang)
-        app.removeTranslator(app._qt_translator)
-        app._qt_translator = QTranslator(app)
-        locale_name = "zh_CN" if new_lang == "zh" else "en"
-        app._qt_translator.load(f"qt_{locale_name}", translations_path)
-        app.installTranslator(app._qt_translator)
+        apply_qt_language(prefs.get("language", lang), app)
 
     window = MainWindow(vault_path, entries, prefs, master_key, master_salt, kdf_spec, trash=trash)
     window.show()

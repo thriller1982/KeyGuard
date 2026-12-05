@@ -445,3 +445,180 @@ def test_main_window_table_column_structure(monkeypatch):
     assert win.table.columnCount() == 7
     assert win.table.item(0, 5).text() == "my notes"
     assert win.table.item(0, 6).text() == "2026-11-08 12:00:00"
+
+
+def test_import_data_save_failure_rolls_back(monkeypatch, tmp_path):
+    import sys
+    from PySide6.QtWidgets import QApplication, QComboBox, QDialog
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    monkeypatch.setattr(main.storage, "save_vault", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+
+    import_file = tmp_path / "entries.json"
+    import_file.write_text('[{"name": "ImportedSite", "password": "pw"}]', encoding="utf-8")
+
+    window = main.MainWindow("test.kgvault", [_entry(id="orig", name="OrigSite")], {}, b"k" * 32, b"s" * 16, {})
+    window._dirty = False
+    monkeypatch.setattr(window, "save_and_refresh", lambda: False)
+    refreshed = []
+    monkeypatch.setattr(window, "refresh_table", lambda: refreshed.append(True))
+    info_calls = []
+    monkeypatch.setattr(main.MsgBox, "information", lambda *args: info_calls.append(args))
+    monkeypatch.setattr(QDialog, "exec", lambda self: True)
+    monkeypatch.setattr(QComboBox, "currentData", lambda self: "json")
+    monkeypatch.setattr(
+        main.QFileDialog,
+        "getOpenFileName",
+        lambda *args, **kwargs: (str(import_file), "JSON Files (*.json)"),
+    )
+
+    window.import_data()
+    assert len(window.passwords) == 1
+    assert window.passwords[0]["name"] == "OrigSite"
+    assert window._dirty is False
+    assert len(refreshed) == 1
+    assert info_calls == []
+
+
+def test_search_ignores_internal_id_and_passwords(monkeypatch):
+    import sys
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    monkeypatch.setattr(main.storage, "save_vault", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+
+    entries = [
+        {
+            "id": "deadbeef1234",
+            "name": "Alpha",
+            "url": "https://alpha.example",
+            "username": "alice",
+            "password": "SuperSecretValue99",
+            "category": "website",
+            "notes": "work account",
+            "password_history": [{"password": "OldSecretValue88", "date": "2026-01-01 00:00:00"}],
+            "updated_at": "2026-11-08 12:00:00",
+        }
+    ]
+    win = main.MainWindow("test.kgvault", entries, {}, b"k" * 32, b"s" * 16, {})
+
+    for query in ("deadbeef", "SuperSecretValue99", "OldSecretValue88"):
+        win.search_bar.setText(query)
+        assert win.table.rowCount() == 0
+
+    win.search_bar.setText("alice")
+    assert win.table.rowCount() == 1
+
+    # Also verify TrashDialog search excludes id, password, and password_history
+    win.trash = [dict(entries[0], deleted_at="2026-11-08 12:30:00")]
+    trash_dlg = main.TrashDialog(win)
+    for query in ("deadbeef", "SuperSecretValue99", "OldSecretValue88"):
+        trash_dlg.search_bar.setText(query)
+        assert trash_dlg.table.rowCount() == 0
+    trash_dlg.search_bar.setText("alice")
+    assert trash_dlg.table.rowCount() == 1
+
+
+def test_delete_shortcut_scoped_to_table(monkeypatch):
+    import sys
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    monkeypatch.setattr(main.storage, "save_vault", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+
+    win = main.MainWindow("test.kgvault", [], {}, b"k" * 32, b"s" * 16, {})
+    assert win.delete_shortcut.parent() is win.table
+    assert win.delete_shortcut.context() == Qt.WidgetWithChildrenShortcut
+
+
+def test_open_vault_applies_preferences_and_resets_totp_secret(monkeypatch):
+    import sys
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    monkeypatch.setattr(main.storage, "save_vault", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+
+    win = main.MainWindow("a.kgvault", [], {"language": "zh", "auto_lock_minutes": 0}, b"k" * 32, b"s" * 16, {})
+    win._last_totp_secret = "SECRET123"
+
+    class StubAuth:
+        def __init__(self, mode, parent=None):
+            pass
+
+        def exec(self):
+            return True
+
+        def get_password(self):
+            return "pw"
+
+    new_prefs = {
+        "language": "en",
+        "auto_lock_minutes": 5,
+        "column_widths": [110, 120, 100, 90, 80, 100, 100],
+    }
+    monkeypatch.setattr(main, "AuthDialog", StubAuth)
+    monkeypatch.setattr(main.storage, "is_vault_file", lambda p: True)
+    monkeypatch.setattr(
+        main.storage,
+        "load_vault",
+        lambda p, pwd: ([_entry(id="new1", name="New")], new_prefs, b"k2" * 16, b"s2" * 8, {}, []),
+    )
+
+    try:
+        win._open_vault_path("b.kgvault")
+        assert win._last_totp_secret == ""
+        assert win.preferences["language"] == "en"
+        assert main.i18n.current_lang == "en"
+        assert win.preferences["auto_lock_minutes"] == 5
+        assert win.idle_timer.isActive() is True
+        assert win.table.columnWidth(0) == 110
+    finally:
+        win.idle_timer.stop()
+        main.apply_qt_language("zh")
+
+
+def test_markdown_roundtrip_with_separator_and_missing_fields(monkeypatch, tmp_path):
+    import sys
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    monkeypatch.setattr(main.storage, "save_vault", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.MainWindow, "closeEvent", lambda self, event: event.accept())
+
+    entries = [
+        {"id": "1", "name": "MinimalSite"},
+        {
+            "id": "2",
+            "name": "MultiNoteSite",
+            "url": "https://example.com",
+            "username": "bob",
+            "password": "pw",
+            "category": "email",
+            "notes": "line1\n---inline---\nline3",
+            "updated_at": "2026-11-08 12:00:00",
+        },
+    ]
+    win = main.MainWindow("test.kgvault", entries, {}, b"k" * 32, b"s" * 16, {})
+    md_path = tmp_path / "export.md"
+    win.export_markdown(str(md_path))
+    parsed = win.import_markdown(str(md_path))
+
+    assert len(parsed) == 2
+    assert parsed[0]["name"] == "MinimalSite"
+    assert parsed[1]["notes"] == "line1\n---inline---\nline3"
+    assert parsed[1]["updated_at"] == "2026-11-08 12:00:00"
+
+
+def test_detect_system_language_no_deprecation_warning():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        lang = main.detect_system_language()
+    assert lang in ("zh", "en")
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]

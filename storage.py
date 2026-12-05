@@ -2,7 +2,6 @@ import datetime
 import glob
 import json
 import os
-import shutil
 import sys
 import tempfile
 import uuid
@@ -23,25 +22,9 @@ DEFAULT_PREFERENCES = {
     "column_widths": [],
 }
 
-DEFAULT_CONFIG = DEFAULT_PREFERENCES
-
 
 class StorageError(Exception):
     pass
-
-
-class ConfigLoadError(StorageError):
-    pass
-
-
-class ConfigSaveError(StorageError):
-    pass
-
-
-class PasswordLoadError(StorageError):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
 
 
 class PasswordSaveError(StorageError):
@@ -50,12 +33,6 @@ class PasswordSaveError(StorageError):
         self.reason = reason
         self.detail = detail
         self.recovery_path = recovery_path
-
-
-class BackupError(StorageError):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
 
 
 class VaultError(StorageError):
@@ -71,26 +48,7 @@ def get_app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def get_data_dir() -> str:
-    return os.path.join(get_app_dir(), "data")
-
-
-DATA_DIR = get_data_dir()
 DEFAULT_VAULT_PATH = os.path.join(get_app_dir(), VAULT_BASENAME)
-LEGACY_DATA_DIR = DATA_DIR
-LEGACY_DATA_CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
-LEGACY_DATA_PASSWORDS_FILE = os.path.join(DATA_DIR, "passwords.json")
-LEGACY_ROOT_CONFIG_FILE = os.path.join(get_app_dir(), "config.json")
-LEGACY_ROOT_PASSWORDS_FILE = os.path.join(get_app_dir(), "passwords.json")
-LEGACY_ROOT_BACKUP_DIR = os.path.join(get_app_dir(), "backups")
-LEGACY_DATA_BACKUP_DIR = os.path.join(DATA_DIR, "backups")
-
-CONFIG_FILE = LEGACY_DATA_CONFIG_FILE
-PASSWORDS_FILE = LEGACY_DATA_PASSWORDS_FILE
-
-
-def ensure_data_dir():
-    os.makedirs(DATA_DIR, exist_ok=True)
 
 
 def _with_preferences_defaults(prefs: dict) -> dict:
@@ -98,9 +56,6 @@ def _with_preferences_defaults(prefs: dict) -> dict:
     if isinstance(prefs, dict):
         merged.update(prefs)
     return merged
-
-
-_with_config_defaults = _with_preferences_defaults
 
 
 def _normalize_entries(passwords):
@@ -120,9 +75,6 @@ def _normalize_entries(passwords):
             else:
                 entry["updated_at"] = ""
     return passwords
-
-
-_normalize_passwords = _normalize_entries
 
 
 def _normalize_trash_entries(trash):
@@ -394,170 +346,6 @@ def write_error_log(operation: str, exc: Exception, **context) -> str | None:
         return log_path
     except OSError:
         return None
-
-
-def detect_legacy_passwords_json() -> dict | None:
-    """检测是否存在旧版 passwords.json（项目根或 data/）。返回 {passwords, config} 或 None。"""
-    for p in (LEGACY_DATA_PASSWORDS_FILE, LEGACY_ROOT_PASSWORDS_FILE):
-        if os.path.exists(p):
-            cfg = LEGACY_DATA_CONFIG_FILE if os.path.exists(LEGACY_DATA_CONFIG_FILE) else (
-                LEGACY_ROOT_CONFIG_FILE if os.path.exists(LEGACY_ROOT_CONFIG_FILE) else None
-            )
-            return {"passwords": p, "config": cfg}
-    return None
-
-
-def _read_legacy_passwords_payload(file_path: str):
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        raise VaultError("missing_file")
-    except json.JSONDecodeError:
-        raise VaultError("invalid_json")
-    except OSError:
-        raise VaultError("read_failed")
-    if not isinstance(data, dict):
-        raise VaultError("invalid_format")
-    salt_hex = data.get("salt")
-    encrypted_hex = data.get("data")
-    if not isinstance(salt_hex, str) or not isinstance(encrypted_hex, str):
-        raise VaultError("invalid_format")
-    try:
-        salt = bytes.fromhex(salt_hex)
-        encrypted = bytes.fromhex(encrypted_hex)
-    except ValueError:
-        raise VaultError("invalid_format")
-    return salt, encrypted
-
-
-def migrate_legacy_passwords_json(
-    legacy_passwords_path: str,
-    legacy_config_path: str | None,
-    target_path: str,
-    password: str,
-) -> tuple[bytes, bytes, dict]:
-    """将旧版 passwords.json + 可选 config.json 迁移为 v3 .kgvault。
-
-    流程：PBKDF2 解密旧文件 → 合并 config.json 偏好 → Argon2id 重加密为 v3 → 旧文件改名 .bak。
-    """
-    salt, encrypted = _read_legacy_passwords_payload(legacy_passwords_path)
-    legacy_key = crypto_utils.derive_key(password, salt)
-    try:
-        decrypted_json = Fernet(legacy_key).decrypt(encrypted).decode()
-    except InvalidToken as exc:
-        raise VaultError("wrong_password") from exc
-    except Exception as exc:
-        raise VaultError("decrypt_failed") from exc
-    try:
-        entries = json.loads(decrypted_json)
-    except json.JSONDecodeError as exc:
-        raise VaultError("invalid_data") from exc
-
-    entries, _ = ensure_entry_ids(_normalize_entries(entries))
-
-    prefs = DEFAULT_PREFERENCES.copy()
-    if legacy_config_path and os.path.exists(legacy_config_path):
-        try:
-            with open(legacy_config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            if isinstance(cfg, dict):
-                prefs = _with_preferences_defaults(cfg)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    new_salt = crypto_utils.generate_salt()
-    new_kdf_spec = _argon2_kdf_spec(new_salt)
-    new_key = crypto_utils.derive_key_for_kdf(password, new_salt, new_kdf_spec)
-    save_vault(target_path, entries, prefs, new_key, new_salt, new_kdf_spec, trash=[])
-
-    for old in (legacy_passwords_path, legacy_config_path):
-        if old and os.path.exists(old):
-            bak = old + ".bak"
-            try:
-                if os.path.exists(bak):
-                    os.remove(bak)
-                os.rename(old, bak)
-            except OSError:
-                pass
-
-    return new_key, new_salt, new_kdf_spec
-
-
-def cleanup_legacy_data_dir():
-    """迁移成功后清理 data/ 目录中的旧文件并尝试删除空目录。"""
-    for p in (LEGACY_DATA_CONFIG_FILE, LEGACY_DATA_PASSWORDS_FILE):
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-    for bak in (LEGACY_DATA_CONFIG_FILE + ".bak", LEGACY_DATA_PASSWORDS_FILE + ".bak"):
-        if os.path.exists(bak):
-            try:
-                os.remove(bak)
-            except OSError:
-                pass
-    for d in (LEGACY_DATA_BACKUP_DIR, LEGACY_DATA_DIR):
-        if os.path.isdir(d):
-            try:
-                shutil.rmtree(d)
-            except OSError:
-                pass
-
-
-def cleanup_legacy_root_files():
-    """清理项目根下的旧 config.json/passwords.json/backups/（迁移后）。"""
-    for p in (LEGACY_ROOT_CONFIG_FILE, LEGACY_ROOT_PASSWORDS_FILE):
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-    for bak in (LEGACY_ROOT_CONFIG_FILE + ".bak", LEGACY_ROOT_PASSWORDS_FILE + ".bak"):
-        if os.path.exists(bak):
-            try:
-                os.remove(bak)
-            except OSError:
-                pass
-    if os.path.isdir(LEGACY_ROOT_BACKUP_DIR):
-        try:
-            shutil.rmtree(LEGACY_ROOT_BACKUP_DIR)
-        except OSError:
-            pass
-
-
-def load_config() -> dict:
-    """兼容旧调用：从 data/config.json 加载明文偏好。新代码应使用 vault 内 preferences。"""
-    if not os.path.exists(LEGACY_DATA_CONFIG_FILE):
-        return DEFAULT_PREFERENCES.copy()
-    try:
-        with open(LEGACY_DATA_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except json.JSONDecodeError as exc:
-        raise ConfigLoadError("invalid_json") from exc
-    except OSError as exc:
-        raise ConfigLoadError("read_failed") from exc
-    if not isinstance(data, dict):
-        raise ConfigLoadError("invalid_format")
-    return _with_preferences_defaults(data)
-
-
-def save_config(config: dict):
-    """兼容旧调用。新代码不应使用。"""
-    ensure_data_dir()
-    tmp = LEGACY_DATA_CONFIG_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_with_preferences_defaults(config), f, indent=2, ensure_ascii=False)
-        os.replace(tmp, LEGACY_DATA_CONFIG_FILE)
-    except OSError as exc:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        raise ConfigSaveError("write_failed") from exc
 
 
 _KGVLT_PROG_ID = "KeyGuard.Vault"

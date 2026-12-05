@@ -6,15 +6,10 @@ import string
 import struct
 import time
 
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 import i18n
 
-
-PBKDF2_ITERATIONS_LEGACY = 600000
 
 DEFAULT_ARGON2_PARAMS = {
     "time_cost": 3,
@@ -28,27 +23,12 @@ def generate_salt() -> bytes:
     return os.urandom(16)
 
 
-def derive_key(password: str, salt: bytes) -> bytes:
-    """基于密码和盐值通过 PBKDF2-SHA256(600k) 派生密钥。
-
-    保留用于兼容旧版 passwords.json 解密与迁移流程，新库请使用
-    ``derive_key_argon2id`` / ``derive_key_for_kdf``。
-    """
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=PBKDF2_ITERATIONS_LEGACY,
-    )
-    return base64.urlsafe_b64encode(kdf.derive(password.encode()))
-
-
 def derive_key_argon2id(password: str, salt: bytes, params: dict | None = None) -> bytes:
     """基于密码和盐值通过 Argon2id 派生对称加密密钥。
 
     params 可覆盖 time_cost / memory_cost_kib / parallelism，缺省取
-    ``DEFAULT_ARGON2_PARAMS``。返回值与 ``derive_key`` 同为 urlsafe-b64
-    的 32 字节密钥，可直接喂给 Fernet。
+    ``DEFAULT_ARGON2_PARAMS``。返回值为 urlsafe-b64 的 32 字节密钥，
+    可直接用于 Fernet。
     """
     p = dict(DEFAULT_ARGON2_PARAMS)
     if params:
@@ -69,24 +49,12 @@ def derive_key_for_kdf(password: str, salt: bytes, kdf_spec: dict) -> bytes:
 
     支持的算法：
         - "argon2id": 使用 Argon2id，params 字段透传
-        - "pbkdf2_sha256": 使用 PBKDF2-SHA256，params.iterations
-          缺省为 ``PBKDF2_ITERATIONS_LEGACY``（兼容旧库）
 
     未知算法抛出 ValueError。
     """
     algorithm = (kdf_spec or {}).get("algorithm")
     if algorithm == "argon2id":
         return derive_key_argon2id(password, salt, (kdf_spec or {}).get("params"))
-    if algorithm == "pbkdf2_sha256":
-        params = (kdf_spec or {}).get("params", {}) or {}
-        iterations = int(params.get("iterations", PBKDF2_ITERATIONS_LEGACY))
-        kdf = PBKDF2HMAC(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            iterations=iterations,
-        )
-        return base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
     raise ValueError(f"unsupported kdf algorithm: {algorithm!r}")
 
 
@@ -231,9 +199,8 @@ def evaluate_password_strength(password: str) -> dict:
         score += 20
     elif length >= 8:
         score += 15
-    elif length >= 6:
-        score += 10
     else:
+        score += 10
         suggestions.append(i18n._t("strength_suggest_min_length"))
 
     has_lower = any(c.islower() for c in password)
@@ -342,6 +309,13 @@ def evaluate_password_strength(password: str) -> dict:
     }
 
 
+def is_master_password_acceptable(password: str) -> bool:
+    """校验主密码是否满足最低安全要求（至少 8 个字符且非弱密码）。"""
+    if not password or len(password) < 8:
+        return False
+    return evaluate_password_strength(password)["strength"] != "weak"
+
+
 def get_strength_color(strength: str) -> str:
     colors = {
         "weak": "#e74c3c",
@@ -365,7 +339,7 @@ def generate_totp(
       - 'empty': 密钥为空
       - 'invalid': 密钥不是有效的 Base32 编码
     """
-    cleaned = secret_str.strip().replace(" ", "").replace("-", "").upper()
+    cleaned = secret_str.strip().replace(" ", "").replace("-", "").upper().rstrip("=")
     if not cleaned:
         return "", 0, "empty"
 

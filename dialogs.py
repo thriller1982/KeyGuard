@@ -40,6 +40,22 @@ CLIPBOARD_CLEAR_MS = 300000
 PASSWORD_GENERATOR_MAX_LENGTH = 128
 
 
+def apply_qt_language(lang: str, app=None):
+    """切换应用语言并重新安装 Qt 标准翻译器。"""
+    i18n.set_language(lang)
+    if app is None:
+        app = QApplication.instance()
+    if app is None:
+        return
+    if hasattr(app, "_qt_translator"):
+        app.removeTranslator(app._qt_translator)
+    app._qt_translator = QTranslator(app)
+    translations_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    locale_name = "zh_CN" if lang == "zh" else "en"
+    app._qt_translator.load(f"qt_{locale_name}", translations_path)
+    app.installTranslator(app._qt_translator)
+
+
 class MsgBox:
     """无声消息框。QMessageBox 在 Windows 上会触发系统提示音。"""
 
@@ -469,7 +485,7 @@ class EntryDialog(QDialog):
             "password": self.password_edit.text(),
             "notes": self.notes_edit.toPlainText(),
             "category": self.category_combo.currentData(),
-            "password_history": self.entry.get("password_history", []) if self.entry else [],
+            "password_history": list(self.entry.get("password_history", [])) if self.entry else [],
             "created_at": created_at,
             "updated_at": now_str,
         }
@@ -544,8 +560,7 @@ class ChangePasswordDialog(QDialog):
             MsgBox.warning(self, i18n._t("error_title"), i18n._t("error_new_pass_match"))
             return
 
-        result = evaluate_password_strength(new_pass)
-        if result["strength"] == "weak":
+        if not crypto_utils.is_master_password_acceptable(new_pass):
             MsgBox.warning(self, i18n._t("error_title"), i18n._t("password_too_weak"))
             return
 
@@ -651,8 +666,7 @@ class AuthDialog(QDialog):
                 MsgBox.warning(self, i18n._t("error_title"), i18n._t("error_new_pass_match"))
                 return
 
-            result = evaluate_password_strength(password)
-            if result["strength"] == "weak":
+            if not crypto_utils.is_master_password_acceptable(password):
                 MsgBox.warning(self, i18n._t("error_title"), i18n._t("password_too_weak"))
                 return
 
@@ -705,19 +719,21 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
+        self.auto_lock_label = QLabel()
         self.auto_lock_combo = QComboBox()
-        self.auto_lock_combo.addItem(i18n._t("auto_lock_never"), 0)
-        self.auto_lock_combo.addItem(i18n._t("auto_lock_1min"), 1)
-        self.auto_lock_combo.addItem(i18n._t("auto_lock_5min"), 5)
-        self.auto_lock_combo.addItem(i18n._t("auto_lock_15min"), 15)
-        self.auto_lock_combo.addItem(i18n._t("auto_lock_30min"), 30)
+        self.auto_lock_combo.addItem("", 0)
+        self.auto_lock_combo.addItem("", 1)
+        self.auto_lock_combo.addItem("", 5)
+        self.auto_lock_combo.addItem("", 15)
+        self.auto_lock_combo.addItem("", 30)
 
         auto_lock = self._prefs.get("auto_lock_minutes", 0)
         index = self.auto_lock_combo.findData(auto_lock)
         if index >= 0:
             self.auto_lock_combo.setCurrentIndex(index)
-        form.addRow(i18n._t("settings_auto_lock"), self.auto_lock_combo)
+        form.addRow(self.auto_lock_label, self.auto_lock_combo)
 
+        self.lang_label = QLabel()
         self.lang_combo = QComboBox()
         self.lang_combo.addItem("English", "en")
         self.lang_combo.addItem("简体中文", "zh")
@@ -726,7 +742,7 @@ class SettingsDialog(QDialog):
         )
         if lang_index >= 0:
             self.lang_combo.setCurrentIndex(lang_index)
-        form.addRow(i18n._t("settings_language"), self.lang_combo)
+        form.addRow(self.lang_label, self.lang_combo)
 
         layout.addLayout(form)
 
@@ -755,13 +771,16 @@ class SettingsDialog(QDialog):
     def _load_prefs(self, parent):
         if parent is not None and hasattr(parent, "preferences"):
             return dict(parent.preferences)
-        try:
-            return storage.load_config()
-        except storage.ConfigLoadError:
-            return storage.DEFAULT_PREFERENCES.copy()
+        return storage.DEFAULT_PREFERENCES.copy()
 
     def retranslate_ui(self):
         self.setWindowTitle(i18n._t("settings_title"))
+        self.auto_lock_label.setText(i18n._t("settings_auto_lock"))
+        self.lang_label.setText(i18n._t("settings_language"))
+        for idx, key in enumerate(
+            ("auto_lock_never", "auto_lock_1min", "auto_lock_5min", "auto_lock_15min", "auto_lock_30min")
+        ):
+            self.auto_lock_combo.setItemText(idx, i18n._t(key))
         if hasattr(self, "save_btn"):
             self.save_btn.setText(i18n._t("entry_save"))
             self.cancel_btn.setText(i18n._t("entry_cancel"))
@@ -812,25 +831,9 @@ class SettingsDialog(QDialog):
             if not parent.save_preferences(self._prefs):
                 MsgBox.warning(self, i18n._t("error_title"), i18n._t("vault_save_failed"))
                 return
-        else:
-            try:
-                storage.save_config(self._prefs)
-            except storage.ConfigSaveError:
-                MsgBox.warning(self, i18n._t("error_title"), i18n._t("config_save_failed"))
-                return
 
         if lang_changed:
-            i18n.set_language(new_lang)
-            app = QApplication.instance()
-            if hasattr(app, "_qt_translator"):
-                app.removeTranslator(app._qt_translator)
-            app._qt_translator = QTranslator()
-
-            translations_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-            locale_name = "zh_CN" if new_lang == "zh" else "en"
-            app._qt_translator.load(f"qt_{locale_name}", translations_path)
-            app.installTranslator(app._qt_translator)
-
+            apply_qt_language(new_lang)
             if parent and hasattr(parent, "retranslate_ui"):
                 parent.retranslate_ui()
             if parent and hasattr(parent, "refresh_table"):
@@ -967,6 +970,12 @@ class TwoFactorDialog(QDialog):
         self.timer.timeout.connect(self.update_code)
         self.timer.start(1000)
 
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(
+            lambda: self.copy_btn.setText(i18n._t("totp_copy_btn"))
+        )
+
         self.retranslate_ui()
         self.update_code()
 
@@ -1020,8 +1029,11 @@ class TwoFactorDialog(QDialog):
     def copy_code(self):
         if self.current_code:
             QApplication.clipboard().setText(self.current_code)
+            parent = self.parent()
+            if parent and hasattr(parent, "clipboard_timer"):
+                parent.clipboard_timer.start(CLIPBOARD_CLEAR_MS)
             self.copy_btn.setText(i18n._t("totp_copied"))
-            QTimer.singleShot(1500, lambda: self.copy_btn.setText(i18n._t("totp_copy_btn")))
+            self._copy_reset_timer.start(1500)
 
     def get_secret(self):
         return self.secret_input.text().strip()
@@ -1110,13 +1122,19 @@ class TrashDialog(QDialog):
         trash = getattr(self.main_window, "trash", []) if self.main_window else []
 
         for i, entry in enumerate(trash):
+            category_text = self._get_category_text(entry.get("category", "other"))
             if search_text:
-                matched = any(
-                    search_text in str(v).lower()
-                    for k, v in entry.items()
-                    if k != "password" and v
+                searchable = (
+                    entry.get("name", ""),
+                    entry.get("username", ""),
+                    entry.get("url", ""),
+                    entry.get("notes", ""),
+                    entry.get("category", ""),
+                    category_text,
+                    entry.get("deleted_at", ""),
+                    entry.get("updated_at", ""),
                 )
-                if not matched:
+                if not any(search_text in str(val).lower() for val in searchable if val):
                     continue
 
             row = self.table.rowCount()
@@ -1127,14 +1145,15 @@ class TrashDialog(QDialog):
             self.table.setItem(row, 0, item_name)
             self.table.setItem(row, 1, QTableWidgetItem(entry.get("username", "")))
             self.table.setItem(row, 2, QTableWidgetItem(entry.get("url", "")))
-            self.table.setItem(
-                row, 3, QTableWidgetItem(self._get_category_text(entry.get("category", "other")))
-            )
+            self.table.setItem(row, 3, QTableWidgetItem(category_text))
             self.table.setItem(row, 4, QTableWidgetItem(entry.get("deleted_at", "")))
 
         total = len(trash)
+        shown = self.table.rowCount()
         if total == 0:
             self.status_label.setText(i18n._t("trash_empty_hint"))
+        elif search_text and shown != total:
+            self.status_label.setText(i18n._t("status_count").format(shown=shown, total=total))
         else:
             self.status_label.setText(i18n._t("trash_status_count").format(total))
 
@@ -1176,9 +1195,9 @@ class TrashDialog(QDialog):
                 self.main_window.passwords.append(entry)
 
         self.main_window.mark_dirty()
-        self.main_window.save_and_refresh()
+        saved = self.main_window.save_and_refresh()
         self.refresh_table()
-        if hasattr(self.main_window, "statusBar"):
+        if saved and hasattr(self.main_window, "statusBar"):
             self.main_window.statusBar().showMessage(
                 i18n._t("restore_success").format(restored_count), 2000
             )
@@ -1210,9 +1229,9 @@ class TrashDialog(QDialog):
                 self.main_window.trash.pop(idx)
 
         self.main_window.mark_dirty()
-        self.main_window.save_and_refresh()
+        saved = self.main_window.save_and_refresh()
         self.refresh_table()
-        if hasattr(self.main_window, "statusBar"):
+        if saved and hasattr(self.main_window, "statusBar"):
             self.main_window.statusBar().showMessage(
                 i18n._t("perm_delete_success").format(count), 2000
             )
@@ -1233,9 +1252,9 @@ class TrashDialog(QDialog):
 
         self.main_window.trash.clear()
         self.main_window.mark_dirty()
-        self.main_window.save_and_refresh()
+        saved = self.main_window.save_and_refresh()
         self.refresh_table()
-        if hasattr(self.main_window, "statusBar"):
+        if saved and hasattr(self.main_window, "statusBar"):
             self.main_window.statusBar().showMessage(
                 i18n._t("trash_cleared_success"), 2000
             )

@@ -11,34 +11,8 @@ import storage
 def storage_module(monkeypatch, tmp_path):
     module = __import__("storage")
     monkeypatch.setattr(module, "get_app_dir", lambda: str(tmp_path))
-    monkeypatch.setattr(module, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(
         module, "DEFAULT_VAULT_PATH", str(tmp_path / "KeyGuard.kgvault")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_DATA_DIR", str(tmp_path / "data")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_DATA_CONFIG_FILE", str(tmp_path / "data" / "config.json")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_DATA_PASSWORDS_FILE", str(tmp_path / "data" / "passwords.json")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_ROOT_CONFIG_FILE", str(tmp_path / "config.json")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_ROOT_PASSWORDS_FILE", str(tmp_path / "passwords.json")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_ROOT_BACKUP_DIR", str(tmp_path / "backups")
-    )
-    monkeypatch.setattr(
-        module, "LEGACY_DATA_BACKUP_DIR", str(tmp_path / "data" / "backups")
-    )
-    monkeypatch.setattr(module, "CONFIG_FILE", str(tmp_path / "data" / "config.json"))
-    monkeypatch.setattr(
-        module, "PASSWORDS_FILE", str(tmp_path / "data" / "passwords.json")
     )
     return module
 
@@ -148,55 +122,6 @@ def test_create_new_vault_writes_valid_v3(storage_module):
     assert trash == []
 
 
-def test_migrate_legacy_passwords_json_to_v3(storage_module):
-    legacy_pw = Path(storage_module.LEGACY_DATA_PASSWORDS_FILE)
-    legacy_pw.parent.mkdir(parents=True, exist_ok=True)
-    salt = crypto_utils.generate_salt()
-    key = crypto_utils.derive_key("secret", salt)
-    from cryptography.fernet import Fernet
-    enc = Fernet(key).encrypt(json.dumps([{"name": "old", "password": "p"}]).encode()).hex()
-    legacy_pw.write_text(json.dumps({"salt": salt.hex(), "data": enc}), encoding="utf-8")
-
-    legacy_cfg = Path(storage_module.LEGACY_DATA_CONFIG_FILE)
-    legacy_cfg.write_text(
-        json.dumps({"language": "en", "auto_lock_minutes": 5, "column_widths": [50]}),
-        encoding="utf-8",
-    )
-
-    target = str(Path(storage_module.get_app_dir()) / "migrated.kgvault")
-    new_key, new_salt, new_kdf = storage_module.migrate_legacy_passwords_json(
-        str(legacy_pw), str(legacy_cfg), target, "secret"
-    )
-
-    entries, prefs, k2, s2, kdf2, trash = storage_module.load_vault(target, "secret")
-    assert entries[0]["name"] == "old"
-    assert prefs["language"] == "en"
-    assert prefs["auto_lock_minutes"] == 5
-    assert kdf2["algorithm"] == "argon2id"
-    assert k2 == new_key
-    assert trash == []
-    # 旧文件改名 .bak
-    assert not legacy_pw.exists()
-    assert Path(str(legacy_pw) + ".bak").exists()
-
-
-def test_migrate_legacy_wrong_password_raises(storage_module):
-    legacy_pw = Path(storage_module.LEGACY_DATA_PASSWORDS_FILE)
-    legacy_pw.parent.mkdir(parents=True, exist_ok=True)
-    salt = crypto_utils.generate_salt()
-    key = crypto_utils.derive_key("secret", salt)
-    from cryptography.fernet import Fernet
-    enc = Fernet(key).encrypt(json.dumps([]).encode()).hex()
-    legacy_pw.write_text(json.dumps({"salt": salt.hex(), "data": enc}), encoding="utf-8")
-
-    target = str(Path(storage_module.get_app_dir()) / "migrated.kgvault")
-    with pytest.raises(storage_module.VaultError) as exc:
-        storage_module.migrate_legacy_passwords_json(str(legacy_pw), None, target, "wrong")
-    assert exc.value.reason == "wrong_password"
-    assert legacy_pw.exists()
-    assert not Path(target).exists()
-
-
 def test_scan_vaults_in_dir_empty(storage_module):
     d = Path(storage_module.get_app_dir())
     assert storage_module.scan_vaults_in_dir(str(d)) == []
@@ -221,39 +146,6 @@ def test_scan_vaults_in_dir_ignores_non_kgvault(storage_module):
     found = storage_module.scan_vaults_in_dir(str(d))
     assert len(found) == 1
     assert found[0] == p1
-
-
-def test_detect_legacy_passwords_json_returns_none_when_clean(storage_module):
-    assert storage_module.detect_legacy_passwords_json() is None
-
-
-def test_detect_legacy_passwords_json_finds_data(storage_module):
-    legacy_pw = Path(storage_module.LEGACY_DATA_PASSWORDS_FILE)
-    legacy_pw.parent.mkdir(parents=True, exist_ok=True)
-    legacy_pw.write_text(json.dumps({"salt": "00", "data": "00"}), encoding="utf-8")
-    result = storage_module.detect_legacy_passwords_json()
-    assert result is not None
-    assert result["passwords"] == str(legacy_pw)
-
-
-def test_cleanup_legacy_data_dir_removes_data_dir(storage_module):
-    data_dir = Path(storage_module.LEGACY_DATA_DIR)
-    data_dir.mkdir(parents=True, exist_ok=True)
-    Path(storage_module.LEGACY_DATA_CONFIG_FILE).write_text("{}", encoding="utf-8")
-    Path(storage_module.LEGACY_DATA_PASSWORDS_FILE).write_text("{}", encoding="utf-8")
-    storage_module.cleanup_legacy_data_dir()
-    assert not data_dir.exists()
-
-
-def test_cleanup_legacy_root_files_removes_root_files(storage_module):
-    Path(storage_module.LEGACY_ROOT_CONFIG_FILE).write_text("{}", encoding="utf-8")
-    Path(storage_module.LEGACY_ROOT_PASSWORDS_FILE).write_text("{}", encoding="utf-8")
-    Path(storage_module.LEGACY_ROOT_BACKUP_DIR).mkdir(parents=True, exist_ok=True)
-    (Path(storage_module.LEGACY_ROOT_BACKUP_DIR) / "x.json").write_text("{}", encoding="utf-8")
-    storage_module.cleanup_legacy_root_files()
-    assert not Path(storage_module.LEGACY_ROOT_CONFIG_FILE).exists()
-    assert not Path(storage_module.LEGACY_ROOT_PASSWORDS_FILE).exists()
-    assert not Path(storage_module.LEGACY_ROOT_BACKUP_DIR).exists()
 
 
 def test_ensure_entry_ids_generates_for_missing(storage_module):
@@ -309,22 +201,6 @@ def test_save_vault_atomic_in_place(storage_module):
     entries, _, _, _, _, _ = storage_module.load_vault(path, "secret")
     assert len(entries) == 1
     assert entries[0]["name"] == "item2"
-
-
-def test_migrate_legacy_generates_entry_ids(storage_module):
-    legacy_pw = Path(storage_module.LEGACY_DATA_PASSWORDS_FILE)
-    legacy_pw.parent.mkdir(parents=True, exist_ok=True)
-    salt = crypto_utils.generate_salt()
-    key = crypto_utils.derive_key("secret", salt)
-    from cryptography.fernet import Fernet
-    enc = Fernet(key).encrypt(json.dumps([{"name": "old", "password": "p"}]).encode()).hex()
-    legacy_pw.write_text(json.dumps({"salt": salt.hex(), "data": enc}), encoding="utf-8")
-
-    target = str(Path(storage_module.get_app_dir()) / "migrated.kgvault")
-    storage_module.migrate_legacy_passwords_json(str(legacy_pw), None, target, "secret")
-    entries, prefs, k, s, kdf, trash = storage_module.load_vault(target, "secret")
-    assert entries[0]["id"]  # 迁移后应有 id
-    assert trash == []
 
 
 def test_save_and_load_vault_trash_roundtrip(storage_module):

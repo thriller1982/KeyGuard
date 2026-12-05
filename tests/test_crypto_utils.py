@@ -1,21 +1,5 @@
 import crypto_utils
 
-from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
-
-
-def test_derive_key_is_stable_for_same_input():
-    salt = b"1234567890abcdef"
-    key1 = crypto_utils.derive_key("master-password", salt)
-    key2 = crypto_utils.derive_key("master-password", salt)
-    assert key1 == key2
-
-
-def test_derive_key_changes_with_different_password():
-    salt = b"1234567890abcdef"
-    key1 = crypto_utils.derive_key("master-password", salt)
-    key2 = crypto_utils.derive_key("different-password", salt)
-    assert key1 != key2
-
 
 def test_derive_key_argon2id_stable():
     salt = b"1234567890abcdef"
@@ -56,17 +40,6 @@ def test_derive_key_for_kdf_argon2id_dispatches():
     }
     key = crypto_utils.derive_key_for_kdf("pw", salt, spec)
     assert key == crypto_utils.derive_key_argon2id("pw", salt, spec["params"])
-
-
-def test_derive_key_for_kdf_pbkdf2_dispatches():
-    salt = b"1234567890abcdef"
-    spec = {
-        "algorithm": "pbkdf2_sha256",
-        "salt": salt.hex(),
-        "params": {"iterations": 600000},
-    }
-    key = crypto_utils.derive_key_for_kdf("pw", salt, spec)
-    assert key == crypto_utils.derive_key("pw", salt)
 
 
 def test_derive_key_for_kdf_unknown_algorithm_raises():
@@ -118,3 +91,17 @@ def test_generate_totp_empty_and_invalid():
     code, rem, status = crypto_utils.generate_totp("invalid189!!!")
     assert status == "invalid"
     assert code == ""
+
+
+def test_is_master_password_acceptable():
+    assert crypto_utils.is_master_password_acceptable("") is False
+    assert crypto_utils.is_master_password_acceptable("aB1!xY") is False
+    assert crypto_utils.is_master_password_acceptable("abcdefg") is False
+    assert crypto_utils.is_master_password_acceptable("aaaaaaaa") is False
+    assert crypto_utils.is_master_password_acceptable("12345678") is False
+    assert crypto_utils.is_master_password_acceptable("MyStr0ng!Pass") is True
+
+
+def test_evaluate_password_strength_short_suggestion():
+    res = crypto_utils.evaluate_password_strength("aB1!xY")
+    assert any("8" in s for s in res["suggestions"])
