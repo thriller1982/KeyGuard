@@ -1,4 +1,4 @@
-# KeyGuard v3.0.0
+# KeyGuard v3.1.0
 
 KeyGuard 是一个基于 Python 和 PySide6 的便携式本地密码管理器。
 
@@ -8,8 +8,8 @@ KeyGuard 是一个基于 Python 和 PySide6 的便携式本地密码管理器。
 
 ## 当前版本
 
-- 产品版本：`3.0.0`
-- 文件版本：`3.0.0`
+- 产品版本：`3.1.0`
+- 文件版本：`3.1.0`
 - 产品名称：`KeyGuard`
 - 版权：`Copyright © 2026 thriller1982. All rights reserved.`
 
@@ -67,8 +67,7 @@ KeyGuard.exe "E:\Vaults\personal.kgvault"
 程序按以下优先级决定要打开的保险库：
 
 1. 命令行提供了有效文件路径时，直接进入该文件的解锁流程。
-2. 检测到旧版 `passwords.json` 时，提示输入原主密码并自动迁移到 v3 `.kgvault`。
-3. 扫描 EXE 或源码所在目录：
+2. 扫描 EXE 或源码所在目录：
    - 恰好存在一个有效 `.kgvault` 时，直接进入解锁流程。
    - 没有或存在多个保险库时，显示“新建/打开”选择器。
 
@@ -172,7 +171,7 @@ KeyGuard.exe "E:\Vaults\personal.kgvault"
   "preferences": {
     "language": "zh|en",
     "auto_lock_minutes": 0,
-    "column_widths": [80, 100, 80, 80, 60, 80]
+    "column_widths": [140, 190, 140, 105, 70, 105, 120]
   },
   "trash": [
     {
@@ -189,11 +188,6 @@ KeyGuard.exe "E:\Vaults\personal.kgvault"
   ]
 }
 ```
-
-兼容性说明：
-
-- v3 格式支持自动迁移旧版 PBKDF2 `passwords.json`。
-- 迁移时自动为缺少 `id` 的条目补全 UUID，并升级为 Argon2id 密码学保护。
 
 ## 安全设计
 
@@ -222,7 +216,7 @@ KeyGuard.exe "E:\Vaults\personal.kgvault"
 python -m pytest -v
 ```
 
-当前 57 项自动化测试全覆盖加密算法、KDF 派生、TOTP 动态计算、保险库安全持久化、格式迁移、回收站软删除与恢复、条目最后修改时间戳、列宽自适应布局及错误容灾等关键链路。
+当前自动化测试集全覆盖 Argon2id 密钥派生、主密码策略、TOTP 动态计算、保险库安全持久化、回收站软删除与恢复、条目最后修改时间戳、Markdown 导入导出、列宽自适应布局及错误容灾等关键链路。
 
 ## 打包
 
@@ -249,8 +243,8 @@ dist\KeyGuard.exe
 
 - `main.py`：主窗口界面、自适应表格、按键调度与生命周期管理
 - `dialogs.py`：条目编辑、认证、设置、2FA 验证器、回收站面板等交互对话框
-- `storage.py`：v3 保险库加解密、原子持久化、回收站存储规范与迁移
-- `crypto_utils.py`：Argon2id/PBKDF2、RFC 6238 TOTP 计算与密码强度评估
+- `storage.py`：v3 保险库加解密、原子持久化与回收站存储规范
+- `crypto_utils.py`：Argon2id 密钥派生、RFC 6238 TOTP 计算与密码强度评估
 - `i18n.py`：中英文双语语言包与即时切换
 - `tests/`：pytest 自动化单元与集成测试集
 - `KeyGuard.spec`：PyInstaller 打包配置规格
